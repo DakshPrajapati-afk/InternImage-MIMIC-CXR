@@ -1,0 +1,36 @@
+# Outputs and checkpoints
+output/
+debug_outptus/
+
+# Virtual environment
+internimage-env/
+
+# Build artifacts
+ops_dcnv3/build/
+ops_dcnv3/dist/
+ops_dcnv3/*.egg-info/
+
+# Backup and test files
+backup_main.py
+test_*.py
+prepare_mimic_data.py
+
+# Analysis scripts
+generate_*.py
+plot_*.py
+
+# Generated docs
+CHOOSE_YOUR_OPTION.md
+FILES_TO_COMMIT.md
+GITHUB_CHECKLIST.md
+MIMIC_README.md
+MIMIC_TRAINING_GUIDE.md
+PERFORMANCE_OPTIMIZATION.md
+PRETRAINED_TRAINING_GUIDE.md
+READY_TO_TRAIN.md
+RESULTS_SUMMARY.md
+SPEED_OPTIMIZATION_GUIDE.md
+TRAINING_INSTRUCTIONS.md
+
+# Utils directory (if not needed)
+classification/utils/

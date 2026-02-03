@@ -1,0 +1,59 @@
+DATA:
+  IMG_ON_MEMORY: False
+  DATA_PATH: '/scratch/dpraja12/data/mimic'
+  DATASET: 'mimic'
+  NUM_WORKERS: 8  # Reduced to avoid system RAM OOM (was 12)
+  PIN_MEMORY: False  # Disabled to save system RAM (32GB limit)
+  BATCH_SIZE: 16  # Per-GPU batch size (total = 24*3 = 72)
+
+MODEL:
+  TYPE: intern_image
+  NAME: intern_image_b_224
+  DROP_PATH_RATE: 0.1
+  NUM_CLASSES: 14
+  LABEL_SMOOTHING: 0.0
+  PRETRAINED: '/home/dpraja12/InternImage/InternImage/classification/pretrained/internimage_b_1k_224.pth'
+  INTERN_IMAGE:
+    CORE_OP: 'DCNv3'
+    DEPTHS: [4, 4, 21, 4]  # InternImage-B architecture
+    GROUPS: [7, 14, 28, 56]  # InternImage-B groups
+    CHANNELS: 112  # InternImage-B channels
+    OFFSET_SCALE: 1.0
+    MLP_RATIO: 4.0
+
+TRAIN:
+  START_EPOCH: 0
+  EPOCHS: 200
+  WARMUP_EPOCHS: 5
+  WEIGHT_DECAY: 0.05
+  BASE_LR: 2.4e-4  # Scaled for effective batch size 72 (24*3 GPUs)
+  WARMUP_LR: 1e-6
+  MIN_LR: 1e-6
+  CLIP_GRAD: 5.0
+  AUTO_RESUME: True
+  ACCUMULATION_STEPS: 1
+  RAND_INIT_FT_HEAD: True  # Randomly initialize the new classification head
+  LR_SCHEDULER:
+    NAME: 'cosine'
+  OPTIMIZER:
+    NAME: 'adamw'
+    EPS: 1e-8
+    BETAS: [0.9, 0.999]
+    MOMENTUM: 0.9
+    USE_ZERO: False
+  EMA:
+    ENABLE: False
+    DECAY: 0.9999
+
+AUG:
+  MIXUP: 0.0  # Disable mixup for multi-label
+  CUTMIX: 0.0  # Disable cutmix for multi-label
+  MIXUP_PROB: 0.0
+  COLOR_JITTER: 0.0
+  AUTO_AUGMENT: 'none'
+
+AMP_OPT_LEVEL: 'O1'
+PRINT_FREQ: 20
+SAVE_FREQ: 5
+EVAL_FREQ: 1
+SEED: 42

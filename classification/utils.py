@@ -280,6 +280,26 @@ def load_pretrained(config, model, logger):
                 idx = [i for i in idx if i != 8 and (i - 8) % 18 != 0 and i != 9 and (i - 9) % 18 != 0]
                 state_dict[k] = v[idx, :]
 
+
+
+    model_dict = model.state_dict()
+    removed_keys = []
+    for k in list(state_dict.keys()):
+        if k in model_dict:
+            if state_dict[k].shape != model_dict[k].shape:
+                # Log and remove mismatched tensors (e.g., pretrained head for 1000 vs 14 classes)
+                logger.warning(
+                    f"[load_pretrained] skip '{k}' from checkpoint: "
+                    f"checkpoint shape {tuple(state_dict[k].shape)} != model shape {tuple(model_dict[k].shape)}"
+                )
+                state_dict.pop(k)
+                removed_keys.append(k)
+        else:
+            # leave unmatched keys to strict=False behavior
+            pass
+
+    if len(removed_keys) > 0:
+        logger.info(f"[load_pretrained] removed {len(removed_keys)} mismatched keys from checkpoint")
     msg = model.load_state_dict(state_dict, strict=False)
     logger.warning(msg)
 

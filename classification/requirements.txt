@@ -1,0 +1,170 @@
+# ============================================================================
+# InternImage-B MIMIC-CXR Training Environment
+# ============================================================================
+# Python: 3.9.20
+# CUDA: 11.3.1
+# cuDNN: 8.2.0
+# OS: Linux RHEL 8.10
+# GCC: 12.1.0+
+#
+# Installation order:
+# 1. Install PyTorch first (see below)
+# 2. pip install -r requirements.txt
+# 3. Build DCNv3: cd ops_dcnv3 && python setup.py install
+# ============================================================================
+
+# ============================================================================
+# STEP 1: Install PyTorch 1.11.0 with CUDA 11.3 FIRST
+# ============================================================================
+# Run this command BEFORE installing other dependencies:
+# pip install torch==1.11.0+cu113 torchvision==0.12.0+cu113 -f https://download.pytorch.org/whl/torch_stable.html
+#
+# NOTE: Do not install torch from this requirements.txt file!
+# The +cu113 wheels are not available via standard pip install -r
+# ============================================================================
+
+# Core dependencies (install after PyTorch)
+# ============================================================================
+
+# Vision and Model Components
+# ----------------------------------------------------------------------------
+timm==0.6.11                # Timm models library
+einops==0.8.0               # Tensor operations
+Pillow==11.3.0              # Image processing
+opencv-python==4.10.0.84    # Computer vision
+
+# Data Processing
+# ----------------------------------------------------------------------------
+numpy==1.26.4               # Numerical computing
+pandas==2.2.3               # Data manipulation
+scikit-learn==1.5.2         # ML utilities and metrics
+scipy==1.13.1               # Scientific computing
+scikit-image==0.24.0        # Image processing
+
+# Configuration
+# ----------------------------------------------------------------------------
+PyYAML==6.0.2               # YAML config files
+yacs==0.1.8                 # Configuration system
+
+# Visualization
+# ----------------------------------------------------------------------------
+matplotlib==3.9.2           # Plotting
+seaborn==0.13.2             # Statistical visualization
+tensorboard==2.11.0         # Training visualization
+
+# Utilities
+# ----------------------------------------------------------------------------
+tqdm==4.67.1                # Progress bars
+termcolor==2.5.0            # Colored terminal output
+ninja==1.11.1.1             # Build system for CUDA extensions
+
+# ============================================================================
+# Optional but Recommended
+# ============================================================================
+
+# Distributed Training (optional, only if using multiple nodes)
+# accelerate==1.10.1        # Hugging Face Accelerate for distributed training
+
+# Weights & Biases logging (optional)
+# wandb==0.18.7             # Experiment tracking
+
+# Development tools (optional)
+# pytest==8.3.4             # Testing
+# ipython==8.29.0           # Interactive Python
+# jupyter==1.1.1            # Jupyter notebooks
+
+# ============================================================================
+# DCNv3 CUDA Extension (REQUIRED - Must be compiled)
+# ============================================================================
+# DCNv3 (Deformable Convolution v3) must be built from source:
+#
+# cd ops_dcnv3
+# python setup.py build install
+#
+# Requirements for compilation:
+# - CUDA 11.3.1
+# - GCC 12.1.0 or newer
+# - PyTorch 1.11.0+cu113 (installed in Step 1)
+# - ninja (included above)
+#
+# Verify installation:
+# python -c "from DCNv3 import DCNv3; print('DCNv3 installed successfully')"
+# ============================================================================
+
+# ============================================================================
+# Installation Instructions
+# ============================================================================
+#
+# Complete setup steps:
+#
+# 1. Create virtual environment:
+#    python3.9 -m venv internimage-env
+#    source internimage-env/bin/activate
+#
+# 2. Install PyTorch 1.11.0 with CUDA 11.3:
+#    pip install torch==1.11.0+cu113 torchvision==0.12.0+cu113 \
+#        -f https://download.pytorch.org/whl/torch_stable.html
+#
+# 3. Install other dependencies:
+#    pip install -r requirements.txt
+#
+# 4. Build DCNv3 CUDA extension:
+#    cd ops_dcnv3
+#    python setup.py build install
+#    cd ..
+#
+# 5. Verify installation:
+#    python -c "import torch; print('PyTorch:', torch.__version__)"
+#    python -c "import torch; print('CUDA available:', torch.cuda.is_available())"
+#    python -c "from DCNv3 import DCNv3; print('DCNv3 OK')"
+#    python -c "import timm; print('timm:', timm.__version__)"
+#
+# 6. (Optional) Install APEX for optimized mixed precision:
+#    git clone https://github.com/NVIDIA/apex
+#    cd apex
+#    pip install -v --disable-pip-version-check --no-cache-dir \
+#        --global-option="--cpp_ext" --global-option="--cuda_ext" ./
+#
+# ============================================================================
+
+# ============================================================================
+# Package Versions Summary (for reference)
+# ============================================================================
+# PyTorch: 1.11.0+cu113
+# torchvision: 0.12.0+cu113
+# timm: 0.6.11
+# numpy: 1.26.4
+# pandas: 2.2.3
+# Pillow: 11.3.0
+# opencv-python: 4.10.0.84
+# scikit-learn: 1.5.2
+# matplotlib: 3.9.2
+# seaborn: 0.13.2
+# CUDA: 11.3.1
+# cuDNN: 8.2.0
+# Python: 3.9.20
+# ============================================================================
+
+# ============================================================================
+# Troubleshooting
+# ============================================================================
+#
+# Issue: DCNv3 compilation fails
+# Solution: Ensure CUDA 11.3 and GCC 12+ are loaded:
+#   module load cuda-11.3.1-gcc-12.1.0
+#   export CUDA_HOME=/usr/local/cuda-11.3
+#
+# Issue: ImportError for DCNv3
+# Solution: Check library path includes PyTorch libs:
+#   export LD_LIBRARY_PATH=$PWD/internimage-env/lib64/python3.9/site-packages/torch/lib:$LD_LIBRARY_PATH
+#
+# Issue: CUDA out of memory
+# Solution: Reduce batch size in config:
+#   DATA.BATCH_SIZE: 16 -> 8
+#   NUM_WORKERS: 8 -> 4
+#
+# Issue: System RAM exhausted
+# Solution: Disable PIN_MEMORY in config:
+#   DATA.PIN_MEMORY: False
+#
+# ============================================================================

@@ -1,0 +1,61 @@
+DATA:
+  IMG_ON_MEMORY: False
+  DATA_PATH: '/scratch/dpraja12/data/mimic'
+  DATASET: 'mimic'
+  NUM_WORKERS: 4
+  PIN_MEMORY: True
+  BATCH_SIZE: 128  # Per GPU
+
+MODEL:
+  TYPE: intern_image
+  NAME: intern_image_s_224
+  DROP_PATH_RATE: 0.4
+  NUM_CLASSES: 14
+  LABEL_SMOOTHING: 0.0
+  PRETRAINED: '/home/dpraja12/InternImage/InternImage/classification/pretrained/internimage_s_1k_224.pth'
+  INTERN_IMAGE:
+    CORE_OP: 'DCNv3'
+    DEPTHS: [4, 4, 21, 4]
+    GROUPS: [5, 10, 20, 40]
+    CHANNELS: 80
+    LAYER_SCALE: 1e-5
+    OFFSET_SCALE: 1.0
+    MLP_RATIO: 4.0
+    POST_NORM: True
+
+TRAIN:
+  START_EPOCH: 0
+  EPOCHS: 200
+  WARMUP_EPOCHS: 5
+  WEIGHT_DECAY: 0.05
+  BASE_LR: 5.0e-4
+  WARMUP_LR: 1e-6
+  MIN_LR: 1e-6
+  CLIP_GRAD: 5.0
+  AUTO_RESUME: True
+  ACCUMULATION_STEPS: 1
+  RAND_INIT_FT_HEAD: True
+  LR_SCHEDULER:
+    NAME: 'cosine'
+  OPTIMIZER:
+    NAME: 'adamw'
+    EPS: 1e-8
+    BETAS: [0.9, 0.999]
+    MOMENTUM: 0.9
+    USE_ZERO: False
+  EMA:
+    ENABLE: True
+    DECAY: 0.9999
+
+AUG:
+  MIXUP: 0.0
+  CUTMIX: 0.0
+  MIXUP_PROB: 0.0
+  COLOR_JITTER: 0.0
+  AUTO_AUGMENT: 'none'
+
+AMP_OPT_LEVEL: 'O1'
+PRINT_FREQ: 20
+SAVE_FREQ: 10
+EVAL_FREQ: 5  # Evaluate every 5 epochs
+SEED: 42

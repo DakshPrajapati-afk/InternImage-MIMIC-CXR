@@ -30,6 +30,7 @@ from utils import NativeScalerWithGradNormCount as NativeScaler
 from utils import (auto_resume_helper, get_grad_norm, load_checkpoint,
                    load_ema_checkpoint, load_pretrained, reduce_tensor,
                    save_checkpoint)
+from sklearn.metrics import roc_auc_score, f1_score
 
 try:
     from apex import amp
@@ -46,6 +47,110 @@ except AttributeError:
     pass
 
 TORCH_VERSION = tuple(int(x) for x in torch.__version__.split('.')[:2])
+import numpy as np
+from sklearn.metrics import roc_auc_score
+import torch
+import warnings
+
+def epoch_train_and_eval(epoch, model, train_loader, val_loader, criterion, optimizer, device, use_amp=False, scaler=None, print_freq=100):
+    # TRAIN
+    model.train()
+    train_loss_sum = 0.0
+    train_batches = 0
+    for i, (imgs, targets) in enumerate(train_loader):
+        imgs = imgs.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True).float()
+
+        if use_amp:
+            with torch.cuda.amp.autocast():
+                logits = model(imgs)
+                loss = criterion(logits, targets)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad()
+        else:
+            logits = model(imgs)
+            loss = criterion(logits, targets)
+            loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+
+        train_loss_sum += loss.item()
+        train_batches += 1
+
+    train_loss = train_loss_sum / max(1, train_batches)
+
+    # VALIDATION (accumulate outputs & targets)
+    model.eval()
+    val_loss_sum = 0.0
+    val_batches = 0
+    all_probs = []
+    all_targets = []
+    with torch.no_grad():
+        for i, (imgs, targets) in enumerate(val_loader):
+            imgs = imgs.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True).float()
+
+            if use_amp:
+                with torch.cuda.amp.autocast():
+                    logits = model(imgs)
+                    loss = criterion(logits, targets)
+            else:
+                logits = model(imgs)
+                loss = criterion(logits, targets)
+
+            val_loss_sum += loss.item()
+            val_batches += 1
+
+            probs = torch.sigmoid(logits).cpu().numpy()  # for BCEWithLogitsLoss
+            targs = targets.cpu().numpy()
+
+            all_probs.append(probs)
+            all_targets.append(targs)
+
+    val_loss = val_loss_sum / max(1, val_batches) if val_batches > 0 else float("nan")
+
+    if len(all_probs) == 0:
+        # empty val set guard
+        val_auc_macro = float("nan")
+        per_class_auc = None
+    else:
+        all_probs = np.vstack(all_probs)      # shape (N, C)
+        all_targets = np.vstack(all_targets)  # shape (N, C)
+        n_classes = all_targets.shape[1]
+        per_class_auc = np.full((n_classes,), np.nan, dtype=float)
+        for c in range(n_classes):
+            y_true_c = all_targets[:, c]
+            y_score_c = all_probs[:, c]
+            # skip if only one class present
+            if np.all(y_true_c == 0) or np.all(y_true_c == 1):
+                per_class_auc[c] = np.nan
+            else:
+                try:
+                    per_class_auc[c] = roc_auc_score(y_true_c, y_score_c)
+                except Exception as e:
+                    warnings.warn(f"roc_auc_score failed for class {c}: {e}")
+                    per_class_auc[c] = np.nan
+        # macro = mean over classes with defined AUC
+        if np.all(np.isnan(per_class_auc)):
+            val_auc_macro = float("nan")
+        else:
+            val_auc_macro = float(np.nanmean(per_class_auc))
+
+    # print header once (you can move header printing to outside loop)
+    header = f"{'Epoch':<6} {'Validation AUC':<16} {'Training Loss':<14} {'Validation Loss':<16}"
+    print(header)
+    # print epoch line
+    auc_str = "nan" if np.isnan(val_auc_macro) else f"{val_auc_macro:.4f}"
+    print(f"{epoch:<6} {auc_str:<16} {train_loss:<14.4f} {val_loss:<16.4f}")
+
+    # optionally print per-class
+    if per_class_auc is not None:
+        per_class_str = ", ".join([f"{i}:{('nan' if np.isnan(a) else f'{a:.4f}')}" for i,a in enumerate(per_class_auc)])
+        print("Per-class AUCs:", per_class_str)
+
+    return {"train_loss": train_loss, "val_loss": val_loss, "val_auc_macro": val_auc_macro, "per_class_auc": per_class_auc}
 
 
 def obsolete_torch_version(torch_version, version_threshold):
@@ -129,11 +234,13 @@ def parse_option():
         help='whether to use ZeroRedundancyOptimizer (ZeRO) to save memory')
 
     # distributed training
-    parser.add_argument('--local-rank',
+    env_local_rank = os.environ.get('LOCAL_RANK')
+    default_local_rank = int(env_local_rank) if env_local_rank is not None else 0
+    parser.add_argument('--local-rank', '--local_rank',
+                        dest='local_rank',
                         type=int,
-                        required=True,
-                        help='local rank for DistributedDataParallel')
-
+                        default=default_local_rank,
+                        help='local rank for DistributedDataParallel (overridden by launcher/env)')
     args, unparsed = parser.parse_known_args()
     config = get_config(args)
 
@@ -165,7 +272,54 @@ def throughput(data_loader, model, logger):
         return
 
 
+def build_dataset(is_train, config):
+    """Build dataset based on config."""
+    if config.DATA.DATASET == 'mimic':
+        from mimic_dataset import MIMICCXRDataset
+        
+        transform = build_transform(is_train, config)
+        split = 'train' if is_train else 'validate'
+        csv_file = f'data/mimic-processed/{split}_labels.csv'
+        
+        dataset = MIMICCXRDataset(
+            csv_file=csv_file,
+            data_root=config.DATA.DATA_PATH,
+            transform=transform
+        )
+        return dataset
+    # ...existing ImageNet dataset code...
+
+
+# def evaluate_multilabel(outputs, targets):
+#     """Calculate multi-label metrics."""
+#     print("Outputs shape:", outputs.shape, "Targets shape:", targets.shape)
+#     probs = torch.sigmoid(outputs)
+    
+#     # Calculate AUC for each class
+#     aucs = []
+#     for i in range(outputs.shape[1]):
+#         try:
+#             auc = roc_auc_score(targets[:, i].cpu(), probs[:, i].cpu())
+#             aucs.append(auc)
+#         except:
+#             pass
+    
+#     mean_auc = np.mean(aucs)
+#     return mean_auc
+
+
 def main(config):
+    logger.info("=" * 50)
+    logger.info("CUDA Configuration Check")
+    logger.info("=" * 50)
+    logger.info(f"CUDA available: {torch.cuda.is_available()}")
+    logger.info(f"CUDA device count: {torch.cuda.device_count()}")
+    if torch.cuda.is_available():
+        logger.info(f"Current CUDA device: {torch.cuda.current_device()}")
+        logger.info(f"CUDA device name: {torch.cuda.get_device_name()}")
+        logger.info(f"CUDA capability: {torch.cuda.get_device_capability()}")
+    logger.info("=" * 50)
+
     # prepare data loaders
     dataset_train, dataset_val, dataset_test, data_loader_train, \
         data_loader_val, data_loader_test, mixup_fn = build_loader(config)
@@ -247,7 +401,8 @@ def main(config):
         criterion = LabelSmoothingCrossEntropy(
             smoothing=config.MODEL.LABEL_SMOOTHING)
     else:
-        criterion = torch.nn.CrossEntropyLoss()
+        criterion = torch.nn.BCEWithLogitsLoss()
+        
 
     max_accuracy = 0.0
     max_ema_accuracy = 0.0
@@ -304,12 +459,18 @@ def main(config):
     if config.EVAL_MODE:
         return
 
+
     # train
     logger.info('Start training')
+    logger.info('=' * 80)
+    logger.info(f"{'Epoch':<8} {'Train Loss':<12} {'Val Loss':<12} {'Val AUC':<12} {'Best AUC':<12}")
+    logger.info('=' * 80)
+    
     start_time = time.time()
     for epoch in range(config.TRAIN.START_EPOCH, config.TRAIN.EPOCHS):
         data_loader_train.sampler.set_epoch(epoch)
 
+        # Training
         train_one_epoch(config,
                         model,
                         criterion,
@@ -321,9 +482,12 @@ def main(config):
                         amp_autocast,
                         loss_scaler,
                         model_ema=model_ema)
+        
+        # Save checkpoint
         if (epoch % config.SAVE_FREQ == 0 or epoch == (config.TRAIN.EPOCHS - 1)) and \
                 config.TRAIN.OPTIMIZER.USE_ZERO:
             optimizer.consolidate_state_dict(to=0)
+        
         if dist.get_rank() == 0 and (epoch % config.SAVE_FREQ == 0
                                      or epoch == (config.TRAIN.EPOCHS - 1)):
             save_checkpoint(config,
@@ -335,12 +499,25 @@ def main(config):
                             loss_scaler,
                             logger,
                             model_ema=model_ema)
+        
+        # Validation
         if data_loader_val is not None and epoch % config.EVAL_FREQ == 0:
             acc1, acc5, loss = validate(config, data_loader_val, model, epoch)
+            
+            if config.DATA.DATASET == 'mimic':
+                metric_name = 'AUC'
+                metric_value = acc1  # For MIMIC, acc1 contains AUC * 100
+            else:
+                metric_name = 'Accuracy'
+                metric_value = acc1
+            
             logger.info(
-                f'Accuracy of the network on the {len(dataset_val)} test images: {acc1:.1f}%'
+                f'{metric_name} of the network on the {len(dataset_val)} val images: {metric_value:.2f}'
             )
+            
+            # Save best checkpoint
             if dist.get_rank() == 0 and acc1 > max_accuracy:
+                logger.info(f'New best {metric_name}: {acc1:.2f} (previous: {max_accuracy:.2f})')
                 save_checkpoint(config,
                                 epoch,
                                 model_without_ddp,
@@ -351,14 +528,16 @@ def main(config):
                                 logger,
                                 model_ema=model_ema,
                                 best='best')
+            
             max_accuracy = max(max_accuracy, acc1)
-            logger.info(f'Max accuracy: {max_accuracy:.2f}%')
+            logger.info(f'Max {metric_name}: {max_accuracy:.2f}')
 
+            # EMA validation
             if config.TRAIN.EMA.ENABLE:
                 acc1, acc5, loss = validate(config, data_loader_val,
                                             model_ema.ema, epoch)
                 logger.info(
-                    f'Accuracy of the ema network on the {len(dataset_val)} test images: {acc1:.1f}%'
+                    f'{metric_name} of the EMA network on the {len(dataset_val)} val images: {acc1:.2f}'
                 )
                 if dist.get_rank() == 0 and acc1 > max_ema_accuracy:
                     save_checkpoint(config,
@@ -372,11 +551,27 @@ def main(config):
                                     model_ema=model_ema,
                                     best='ema_best')
                 max_ema_accuracy = max(max_ema_accuracy, acc1)
-                logger.info(f'Max ema accuracy: {max_ema_accuracy:.2f}%')
+                logger.info(f'Max EMA {metric_name}: {max_ema_accuracy:.2f}')
 
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
-    logger.info('Training time {}'.format(total_time_str))
+    logger.info('=' * 80)
+    logger.info(f'Training completed in {total_time_str}')
+    logger.info(f'Best {metric_name}: {max_accuracy:.2f}')
+    if config.TRAIN.EMA.ENABLE:
+        logger.info(f'Best EMA {metric_name}: {max_ema_accuracy:.2f}')
+    logger.info('=' * 80)
+
+
+
+
+
+
+
+
+
+
+
 
 
 def train_one_epoch(config,
@@ -408,7 +603,7 @@ def train_one_epoch(config,
         if type(samples) == list:
             samples = [item.cuda(non_blocking=True) for item in samples]
         else:
-            samples = samples.cuda(non_blocking=True)
+            samples = samples.cuda(non_blocking=True)  # Removed .contiguous(memory_format=...)
         targets = targets.cuda(non_blocking=True)
 
         if mixup_fn is not None:
@@ -494,7 +689,9 @@ def train_one_epoch(config,
 
             lr_scheduler.step_update(epoch * num_steps + idx)
 
-        torch.cuda.synchronize()
+        # Only sync occasionally for logging, not every batch
+        if idx % config.PRINT_FREQ == 0:
+            torch.cuda.synchronize()
 
         loss_meter.update(loss.item(), targets.size(0))
         if grad_norm is not None:
@@ -515,21 +712,107 @@ def train_one_epoch(config,
                 f'loss {loss_meter.val:.4f} ({loss_meter.avg:.4f})\t'
                 f'grad_norm {norm_meter.val:.4f} ({norm_meter.avg:.4f}/{norm_meter.var:.4f})\t'
                 f'mem {memory_used:.0f}MB')
+    
     epoch_time = time.time() - start
     logger.info(
         f'EPOCH {epoch} training takes {datetime.timedelta(seconds=int(epoch_time))}'
     )
+    
+    return loss_meter.avg  # Return average training loss
+
+
+
+
+def evaluate_multilabel(outputs, targets):
+    """
+    Calculate multi-label AUC metrics.
+    
+    Args:
+        outputs: Tensor of shape (N, C) - raw logits from model
+        targets: Tensor of shape (N, C) - ground truth labels (0 or 1)
+    
+    Returns:
+        mean_auc: Mean AUC across all classes
+        per_class_aucs: List of AUC values for each class
+    """
+    logger.info(f"AUC Calculation - Outputs: {outputs.shape}, Targets: {targets.shape}")
+    
+    # Convert to numpy
+    probs = torch.sigmoid(outputs).cpu().numpy()
+    targets_np = targets.cpu().numpy()
+    
+    # Class names for MIMIC-CXR
+    class_names = [
+        'Atelectasis', 'Cardiomegaly', 'Consolidation', 'Edema',
+        'Enlarged Cardiomediastinum', 'Fracture', 'Lung Lesion',
+        'Lung Opacity', 'No Finding', 'Pleural Effusion',
+        'Pleural Other', 'Pneumonia', 'Pneumothorax', 'Support Devices'
+    ]
+    
+    num_classes = outputs.shape[1]
+    per_class_aucs = []
+    
+    logger.info("Per-class AUC:")
+    logger.info("-" * 60)
+    
+    for i in range(num_classes):
+        class_name = class_names[i] if i < len(class_names) else f"Class_{i}"
+        y_true = targets_np[:, i]
+        y_score = probs[:, i]
+        
+        # Check if we have both positive and negative samples
+        unique_labels = np.unique(y_true)
+        num_positive = np.sum(y_true == 1)
+        num_negative = np.sum(y_true == 0)
+        
+        if len(unique_labels) < 2:
+            logger.warning(f"  {class_name:30s}: SKIPPED (only {'positive' if num_positive > 0 else 'negative'} samples)")
+            per_class_aucs.append(np.nan)
+        else:
+            try:
+                auc = roc_auc_score(y_true, y_score)
+                per_class_aucs.append(auc)
+                logger.info(f"  {class_name:30s}: AUC = {auc:.4f} (pos={num_positive}, neg={num_negative})")
+            except Exception as e:
+                logger.error(f"  {class_name:30s}: ERROR - {str(e)}")
+                per_class_aucs.append(np.nan)
+    
+    logger.info("-" * 60)
+    
+    # Calculate mean AUC (excluding NaN values)
+    valid_aucs = [auc for auc in per_class_aucs if not np.isnan(auc)]
+    
+    if len(valid_aucs) > 0:
+        mean_auc = np.mean(valid_aucs)
+        logger.info(f"Mean AUC: {mean_auc:.4f} (computed from {len(valid_aucs)}/{num_classes} classes)")
+    else:
+        mean_auc = 0.0
+        logger.error("WARNING: Could not compute AUC for any class!")
+    
+    return mean_auc, per_class_aucs
 
 
 @torch.no_grad()
 def validate(config, data_loader, model, epoch=None):
-    criterion = torch.nn.CrossEntropyLoss()
+    """Validation function with proper AUC calculation for MIMIC."""
     model.eval()
+
+    if config.DATA.DATASET == 'mimic':
+        criterion = torch.nn.BCEWithLogitsLoss()
+        logger.info("Using BCEWithLogitsLoss for MIMIC dataset")
+        # Collect all outputs and targets for proper AUC calculation
+        all_outputs = []
+        all_targets = []
+    else:
+        criterion = torch.nn.CrossEntropyLoss()
 
     batch_time = AverageMeter()
     loss_meter = AverageMeter()
-    acc1_meter = AverageMeter()
-    acc5_meter = AverageMeter()
+    
+    # Metric meters for non-MIMIC datasets
+    if config.DATA.DATASET != 'mimic':
+        acc1_meter = AverageMeter()
+        acc5_meter = AverageMeter()
 
     end = time.time()
     for idx, (images, target) in enumerate(data_loader):
@@ -538,48 +821,73 @@ def validate(config, data_loader, model, epoch=None):
         else:
             images = images.cuda(non_blocking=True)
         target = target.cuda(non_blocking=True)
+        
+        # Forward pass
         output = model(images)
-
-        # convert 22k to 1k to evaluate
-        if output.size(-1) == 21841:
-            convert_file = './meta_data/map22kto1k.txt'
-            with open(convert_file, 'r') as f:
-                convert_list = [int(line) for line in f.readlines()]
-            output = output[:, convert_list]
-
-        # measure accuracy and record loss
         loss = criterion(output, target)
-        acc1, acc5 = accuracy(output, target, topk=(1, 5))
 
-        acc1 = reduce_tensor(acc1)
-        acc5 = reduce_tensor(acc5)
+        if config.DATA.DATASET == 'mimic':
+            # Collect outputs and targets (move to CPU to avoid GPU OOM)
+            all_outputs.append(output.cpu())
+            all_targets.append(target.cpu())
+        else:
+            # Original ImageNet metrics
+            acc1, acc5 = accuracy(output, target, topk=(1, 5))
+            acc1 = reduce_tensor(acc1)
+            acc5 = reduce_tensor(acc5)
+            acc1_meter.update(acc1.item(), target.size(0))
+            acc5_meter.update(acc5.item(), target.size(0))
+
+        # Reduce loss across GPUs
         loss = reduce_tensor(loss)
-
         loss_meter.update(loss.item(), target.size(0))
-        acc1_meter.update(acc1.item(), target.size(0))
-        acc5_meter.update(acc5.item(), target.size(0))
 
-        # measure elapsed time
+        # Measure elapsed time
         batch_time.update(time.time() - end)
         end = time.time()
 
         if idx % config.PRINT_FREQ == 0:
             memory_used = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-            logger.info(f'Test: [{idx}/{len(data_loader)}]\t'
-                        f'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
-                        f'Loss {loss_meter.val:.4f} ({loss_meter.avg:.4f})\t'
-                        f'Acc@1 {acc1_meter.val:.3f} ({acc1_meter.avg:.3f})\t'
-                        f'Acc@5 {acc5_meter.val:.3f} ({acc5_meter.avg:.3f})\t'
-                        f'Mem {memory_used:.0f}MB')
-    if epoch is not None:
-        logger.info(
-            f'[Epoch:{epoch}] * Acc@1 {acc1_meter.avg:.3f} Acc@5 {acc5_meter.avg:.3f}'
-        )
-    else:
-        logger.info(
-            f' * Acc@1 {acc1_meter.avg:.3f} Acc@5 {acc5_meter.avg:.3f}')
+            if config.DATA.DATASET == 'mimic':
+                logger.info(
+                    f'Test: [{idx}/{len(data_loader)}]\t'
+                    f'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
+                    f'Loss {loss_meter.val:.4f} ({loss_meter.avg:.4f})\t'
+                    f'Mem {memory_used:.0f}MB')
+            else:
+                logger.info(
+                    f'Test: [{idx}/{len(data_loader)}]\t'
+                    f'Time {batch_time.val:.3f} ({batch_time.avg:.3f})\t'
+                    f'Loss {loss_meter.val:.4f} ({loss_meter.avg:.4f})\t'
+                    f'Acc@1 {acc1_meter.val:.3f} ({acc1_meter.avg:.3f})\t'
+                    f'Acc@5 {acc5_meter.val:.3f} ({acc5_meter.avg:.3f})\t'
+                    f'Mem {memory_used:.0f}MB')
 
-    return acc1_meter.avg, acc5_meter.avg, loss_meter.avg
+    # Calculate final metrics
+    if config.DATA.DATASET == 'mimic':
+        # Concatenate all outputs and targets
+        all_outputs = torch.cat(all_outputs, dim=0)
+        all_targets = torch.cat(all_targets, dim=0)
+        
+        logger.info(f"Computing AUC on {all_outputs.shape[0]} validation samples...")
+        
+        # Calculate AUC on complete validation set
+        mean_auc, per_class_aucs = evaluate_multilabel(all_outputs, all_targets)
+        
+        if epoch is not None:
+            logger.info(f'[Epoch:{epoch}] * Mean AUC {mean_auc:.4f} Loss {loss_meter.avg:.4f}')
+        else:
+            logger.info(f' * Mean AUC {mean_auc:.4f} Loss {loss_meter.avg:.4f}')
+        
+        return mean_auc * 100, 0, loss_meter.avg  # Scale to 0-100 for consistency with accuracy
+    else:
+        # Original ImageNet return
+        if epoch is not None:
+            logger.info(
+                f'[Epoch:{epoch}] * Acc@1 {acc1_meter.avg:.3f} Acc@5 {acc5_meter.avg:.3f}')
+        else:
+            logger.info(f' * Acc@1 {acc1_meter.avg:.3f} Acc@5 {acc5_meter.avg:.3f}')
+        return acc1_meter.avg, acc5_meter.avg, loss_meter.avg
 
 
 if __name__ == '__main__':
